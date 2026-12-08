@@ -30,6 +30,7 @@ from vllm.config import VllmConfig
 from vllm.config.utils import hash_config
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
+from vllm.utils.startup_diagnostics import startup_event
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu_worker import Worker
@@ -103,14 +104,24 @@ def _load_plan(fingerprint: str) -> dict | None:
         with open(path) as f:
             plan = json.load(f)
     except FileNotFoundError:
+        startup_event("cache", cache="startup_plan", outcome="miss", reason="not_found")
         return None
     except (OSError, json.JSONDecodeError) as e:
         logger.warning("Ignoring unreadable startup plan %s: %s", path, e)
+        startup_event(
+            "cache", cache="startup_plan", outcome="error", reason="unreadable"
+        )
         return None
     if (
         plan.get("schema") != PLAN_SCHEMA_VERSION
         or plan.get("fingerprint") != fingerprint
     ):
+        startup_event(
+            "cache",
+            cache="startup_plan",
+            outcome="rejected",
+            reason="schema_or_fingerprint",
+        )
         return None
     return plan
 
@@ -128,8 +139,14 @@ def _applicable_kv_cache_memory_bytes(
     kv_bytes = plan.get("kv_cache_memory_bytes")
     baseline = plan.get("free_memory_baseline")
     if not isinstance(kv_bytes, int) or not isinstance(baseline, int):
+        startup_event(
+            "cache", cache="startup_plan", outcome="rejected", reason="invalid_values"
+        )
         return None
     if kv_bytes <= 0:
+        startup_event(
+            "cache", cache="startup_plan", outcome="rejected", reason="invalid_kv_bytes"
+        )
         return None
     if current_free_memory < baseline:
         logger.info(
@@ -139,6 +156,12 @@ def _applicable_kv_cache_memory_bytes(
             current_free_memory / (1 << 30),
             baseline / (1 << 30),
         )
+        startup_event(
+            "cache",
+            cache="startup_plan",
+            outcome="rejected",
+            reason="insufficient_free_memory",
+        )
         return None
     return kv_bytes
 
@@ -147,10 +170,15 @@ def maybe_apply_startup_plan(worker: "Worker") -> None:
     """If enabled and `--kv-cache-memory` was not set explicitly, apply a
     persisted plan by setting `worker.cache_config.kv_cache_memory_bytes`.
     No-op unless `VLLM_ENABLE_STARTUP_PLAN=1`."""
-    if (
-        not envs.VLLM_ENABLE_STARTUP_PLAN
-        or worker.cache_config.kv_cache_memory_bytes is not None
-    ):
+    if not envs.VLLM_ENABLE_STARTUP_PLAN:
+        startup_event(
+            "cache", cache="startup_plan", outcome="bypass", reason="disabled"
+        )
+        return
+    if worker.cache_config.kv_cache_memory_bytes is not None:
+        startup_event(
+            "cache", cache="startup_plan", outcome="bypass", reason="explicit_kv_memory"
+        )
         return
     fingerprint = compute_plan_fingerprint(
         worker.vllm_config,
@@ -177,6 +205,7 @@ def maybe_apply_startup_plan(worker: "Worker") -> None:
         current_free_memory / (1 << 30),
     )
     worker.cache_config.kv_cache_memory_bytes = kv_bytes
+    startup_event("cache", cache="startup_plan", outcome="hit", reason="applied")
 
 
 def maybe_save_startup_plan(worker: "Worker", kv_cache_memory_bytes: int) -> None:
@@ -207,3 +236,6 @@ def maybe_save_startup_plan(worker: "Worker", kv_cache_memory_bytes: int) -> Non
         logger.info("Saved startup plan to %s", path)
     except OSError as e:
         logger.warning("Failed to save startup plan to %s: %s", path, e)
+        startup_event(
+            "cache", cache="startup_plan", outcome="error", reason="save_failed"
+        )

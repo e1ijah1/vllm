@@ -35,6 +35,7 @@ from vllm.tasks import ScoreType
 from vllm.transformers_utils.dynamic_module import try_get_class_from_dynamic_module
 from vllm.utils.file_utils import atomic_writer
 from vllm.utils.hashing import safe_hash
+from vllm.utils.startup_diagnostics import startup_event
 
 if TYPE_CHECKING:
     from vllm.config.model import AttnTypeStr
@@ -1165,6 +1166,9 @@ class _LazyRegisteredModel(_BaseRegisteredModel):
                     self.module_name,
                     self.class_name,
                 )
+                startup_event(
+                    "cache", cache="model_info", outcome="miss", reason="not_found"
+                )
                 return None
 
             if mi_dict["hash"] != module_hash:
@@ -1173,15 +1177,26 @@ class _LazyRegisteredModel(_BaseRegisteredModel):
                     self.module_name,
                     self.class_name,
                 )
+                startup_event(
+                    "cache",
+                    cache="model_info",
+                    outcome="rejected",
+                    reason="hash_mismatch",
+                )
                 return None
 
             # file not changed, use cached _ModelInfo properties
-            return _ModelInfo(**mi_dict["modelinfo"])
+            model_info = _ModelInfo(**mi_dict["modelinfo"])
+            startup_event("cache", cache="model_info", outcome="hit", reason="valid")
+            return model_info
         except Exception:
             logger.debug(
                 "Cached model info for class %s.%s error. ",
                 self.module_name,
                 self.class_name,
+            )
+            startup_event(
+                "cache", cache="model_info", outcome="error", reason="load_failed"
             )
             return None
 
@@ -1199,6 +1214,9 @@ class _LazyRegisteredModel(_BaseRegisteredModel):
                 json.dump(modelinfo_dict, f, indent=2)
         except Exception:
             logger.exception("Error saving model info cache.")
+            startup_event(
+                "cache", cache="model_info", outcome="error", reason="save_failed"
+            )
 
     def _get_module_hash(self) -> str | None:
         # Modules registered with a non-default location (e.g. the
@@ -1237,6 +1255,10 @@ class _LazyRegisteredModel(_BaseRegisteredModel):
                     self.module_name,
                     self.class_name,
                 )
+        else:
+            startup_event(
+                "cache", cache="model_info", outcome="bypass", reason="module_not_found"
+            )
 
         # Performed in another process to avoid initializing CUDA
         mi = _run_in_subprocess(

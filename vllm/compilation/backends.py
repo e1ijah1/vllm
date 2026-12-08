@@ -33,6 +33,7 @@ from vllm.logging_utils import lazy
 from vllm.platforms import current_platform
 from vllm.tracing import instrument, instrument_manual
 from vllm.utils.import_utils import resolve_obj_by_qualname
+from vllm.utils.startup_diagnostics import startup_event
 
 from .caching import (
     VllmSerializableFunction,
@@ -205,8 +206,22 @@ class CompilerManager:
         compile_range: Range,
     ) -> Callable[..., Any] | None:
         if not self.use_aot_compile:
+            startup_event(
+                "cache", cache="compile_graph", outcome="bypass", reason="aot_disabled"
+            )
             return None
         if (compile_range, graph_index, self.compiler.name) not in self.cache:
+            if getattr(self, "disable_cache", False):
+                startup_event(
+                    "cache", cache="compile_graph", outcome="bypass", reason="disabled"
+                )
+            else:
+                startup_event(
+                    "cache",
+                    cache="compile_graph",
+                    outcome="miss",
+                    reason="entry_not_found",
+                )
             return None
 
         def parse_value(value: Any) -> tuple[tuple[str, str], str]:
@@ -224,6 +239,12 @@ class CompilerManager:
         except Exception:
             # When the cache is outdated, we should ignore the existing file.
             # This should cause the correct cache to be generated again.
+            startup_event(
+                "cache",
+                cache="compile_graph",
+                outcome="rejected",
+                reason="invalid_entry",
+            )
             return None
 
         compiled_graph = self.compiler.load(
@@ -237,6 +258,17 @@ class CompilerManager:
             self.compiler.name,
             handle,
         )
+        if compiled_graph is not None:
+            startup_event(
+                "cache", cache="compile_graph", outcome="hit", reason="loaded"
+            )
+        else:
+            startup_event(
+                "cache",
+                cache="compile_graph",
+                outcome="miss",
+                reason="load_returned_none",
+            )
         return compiled_graph
 
     @instrument(span_name="Compile graph")

@@ -37,6 +37,10 @@ def maybe_run_omni() -> bool:
 
 
 def main():
+    if sys.argv[1:2] == ["serve"]:
+        from vllm.utils.startup_diagnostics import initialize
+
+        initialize()
     if maybe_run_omni():
         return
 

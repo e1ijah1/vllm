@@ -26,6 +26,7 @@ from vllm.model_executor.model_loader.utils import (
 from vllm.platforms import current_platform
 from vllm.tracing import instrument
 from vllm.utils.mem_utils import format_gib
+from vllm.utils.startup_diagnostics import startup_event
 from vllm.utils.torch_utils import set_default_torch_dtype
 
 logger = init_logger(__name__)
@@ -140,9 +141,21 @@ class BaseModelLoader(ABC):
         with set_default_torch_dtype(model_config.dtype):
             with target_device:
                 time_before_load = time.perf_counter()
+                startup_event(
+                    "model_construct_start",
+                    role="worker",
+                    rank=vllm_config.parallel_config.rank,
+                    prefix=prefix,
+                )
                 model = self.create_model(
                     vllm_config=vllm_config,
                     model_config=model_config,
+                    prefix=prefix,
+                )
+                startup_event(
+                    "model_construct_end",
+                    role="worker",
+                    rank=vllm_config.parallel_config.rank,
                     prefix=prefix,
                 )
                 time_after_load = time.perf_counter()
@@ -155,7 +168,19 @@ class BaseModelLoader(ABC):
                 logger.debug("Loading weights on %s ...", load_device)
                 if direct_reload_enabled():
                     track_loaded_params(model)  # what every update must load again
+                startup_event(
+                    "weights_load_start",
+                    role="worker",
+                    rank=vllm_config.parallel_config.rank,
+                    prefix=prefix,
+                )
                 self.load_weights(model, model_config)
+                startup_event(
+                    "weights_load_end",
+                    role="worker",
+                    rank=vllm_config.parallel_config.rank,
+                    prefix=prefix,
+                )
 
                 # Release transient tensors held by PyTorch's caching allocator
                 # before weight post-processing and raw CUDA driver allocations.
@@ -173,10 +198,22 @@ class BaseModelLoader(ABC):
 
                 # Process weights into kernel format. Note that when using online
                 # quantization, weights are (typically) quantized as they are loaded.
+                startup_event(
+                    "weights_postprocess_start",
+                    role="worker",
+                    rank=vllm_config.parallel_config.rank,
+                    prefix=prefix,
+                )
                 if _has_online_quant(model):
                     finalize_layerwise_processing(model, model_config)
 
                 process_weights_after_loading(model, model_config, target_device)
+                startup_event(
+                    "weights_postprocess_end",
+                    role="worker",
+                    rank=vllm_config.parallel_config.rank,
+                    prefix=prefix,
+                )
                 log_online_quantization_time(vllm_config)
             except Exception:
                 # The model runner logs the backends of a loaded model. A

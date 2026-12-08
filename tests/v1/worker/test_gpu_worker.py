@@ -474,8 +474,12 @@ def test_startup_plan_fingerprint_sensitivity(plan_env):
         assert base != fp(_plan_worker().vllm_config, 0, 1)
 
 
-def test_startup_plan_apply_gate(plan_env):
+def test_startup_plan_apply_gate(plan_env, monkeypatch, tmp_path):
     """Only a fingerprint-matching, memory-safe plan is ever applied."""
+    events_path = tmp_path / "events.jsonl"
+    events_path.touch()
+    monkeypatch.setenv("VLLM_STARTUP_DIAGNOSTICS", "1")
+    monkeypatch.setenv("VLLM_STARTUP_DIAGNOSTICS_FILE", str(events_path))
     maybe_save_startup_plan(_plan_worker(), 50 * GiB_bytes)
 
     applied = _plan_worker()
@@ -492,6 +496,13 @@ def test_startup_plan_apply_gate(plan_env):
     explicit = _plan_worker(kv_bytes=7 * GiB_bytes)
     maybe_apply_startup_plan(explicit)
     assert explicit.cache_config.kv_cache_memory_bytes == 7 * GiB_bytes
+    events = [json.loads(line) for line in events_path.read_text().splitlines()]
+    assert [(e["cache"], e["outcome"], e["reason"]) for e in events] == [
+        ("startup_plan", "hit", "applied"),
+        ("startup_plan", "rejected", "insufficient_free_memory"),
+        ("startup_plan", "miss", "not_found"),
+        ("startup_plan", "bypass", "explicit_kv_memory"),
+    ]
 
 
 def test_startup_plan_rejects_budget_recorded_before_aux_capture(plan_env):

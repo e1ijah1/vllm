@@ -55,6 +55,7 @@ from vllm.utils.gc_utils import (
 )
 from vllm.utils.hashing import get_hash_fn_by_name
 from vllm.utils.network_utils import make_zmq_socket
+from vllm.utils.startup_diagnostics import startup_event
 from vllm.utils.system_utils import decorate_logs, set_process_title
 from vllm.utils.watch_dog import get_watch_dog, start_watch_dog
 from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
@@ -294,6 +295,12 @@ class EngineCore:
         # Enable environment variable cache (e.g. assume no more
         # environment variable overrides after this point)
         enable_envs_cache()
+        if type(self) is EngineCore:
+            startup_event(
+                "engine_core_ready",
+                role="engine",
+                rank=vllm_config.parallel_config.data_parallel_rank,
+            )
 
     @instrument(span_name="Prepare model")
     def _initialize_kv_caches(self, vllm_config: VllmConfig) -> KVCacheConfig:
@@ -1527,6 +1534,8 @@ class EngineCoreProc(EngineCore):
                 refusal := self.checkpoint_prepare()
             ):
                 raise RuntimeError(refusal)
+
+        startup_event("engine_core_ready", role="engine", rank=self.engine_index)
 
     @contextmanager
     def _perform_handshakes(

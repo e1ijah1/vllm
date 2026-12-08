@@ -21,6 +21,7 @@ from vllm.utils.cpu_resource_utils import (
     get_worker_memory_nodes,
 )
 from vllm.utils.mem_utils import format_gib
+from vllm.utils.startup_diagnostics import startup_event
 from vllm.utils.torch_utils import set_random_seed
 from vllm.v1.worker.cpu.model_runner import CPUModelRunner
 from vllm.v1.worker.gpu_worker import Worker, init_worker_distributed_environment
@@ -184,7 +185,16 @@ class CPUWorker(Worker):
 
     def determine_available_memory(self) -> int:
         if self._should_warm_up_model():
+            startup_event(
+                "profile_start",
+                role="worker",
+                rank=self.rank,
+                local_rank=self.local_rank,
+            )
             self.model_runner.warming_up_model()
+            startup_event(
+                "profile_end", role="worker", rank=self.rank, local_rank=self.local_rank
+            )
 
         allowed_cpu_list = get_allowed_cpu_list()
         cpu_core = allowed_cpu_list[0]
@@ -257,6 +267,9 @@ class CPUWorker(Worker):
         return kv_cache_size
 
     def compile_or_warm_up_model(self) -> CompilationTimes:
+        startup_event(
+            "warmup_start", role="worker", rank=self.rank, local_rank=self.local_rank
+        )
         # Note: the model has been compiled in determine_available_memory(),
         # Only compile here for models without kv cache
         if len(self.model_runner.kv_caches) == 0 and self._should_warm_up_model():
@@ -281,6 +294,9 @@ class CPUWorker(Worker):
         # the model initialization and profiling.
         set_random_seed(
             self.model_config.seed, self.parallel_config.data_parallel_index
+        )
+        startup_event(
+            "warmup_end", role="worker", rank=self.rank, local_rank=self.local_rank
         )
         return CompilationTimes(
             language_model=self.compilation_config.compilation_time,

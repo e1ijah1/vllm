@@ -10,10 +10,12 @@ and cache operations) for both cold and warm scenarios:
 
 import argparse
 import json
+import math
 import multiprocessing
 import os
 import shlex
 import shutil
+import socket
 import tempfile
 import time
 from contextlib import contextmanager, nullcontext
@@ -32,6 +34,7 @@ from vllm.benchmarks.lib.utils import (
 from vllm.benchmarks.sweep.server import ServerProcess
 from vllm.engine.arg_utils import EngineArgs
 from vllm.utils.argparse_utils import FlexibleArgumentParser
+from vllm.utils.startup_diagnostics import clock_domain
 
 PERCENTAGES = [10, 25, 50, 75, 90, 99]
 
@@ -61,7 +64,39 @@ _BASE_METRICS = [
 _SERVE_METRICS = [
     MetricDesc("ready_time", "ready", "Launch to ready"),
     MetricDesc("first_token_time", "first_token", "Launch to first token"),
+    MetricDesc("request_latency", "request_latency", "Request to completion"),
+    MetricDesc("completion_time", "completion", "Launch to completion"),
 ]
+_STARTUP_BOUNDARIES = (
+    "serve_start",
+    "model_load_start",
+    "engine_ready",
+    "http_ready",
+    "first_response_complete",
+)
+_EVENT_PREFIX = "VLLM_STARTUP_EVENT "
+_STAGE_METRICS = (
+    MetricDesc(
+        "launch_to_model_load_start",
+        "launch_to_model_load_start",
+        "Launch to model load",
+    ),
+    MetricDesc(
+        "model_load_start_to_engine_ready",
+        "model_load_to_engine_ready",
+        "Model load to engine ready",
+    ),
+    MetricDesc(
+        "engine_ready_to_client_ready",
+        "engine_ready_to_client_ready",
+        "Engine ready to client ready",
+    ),
+    MetricDesc(
+        "client_ready_to_completion",
+        "client_ready_to_completion",
+        "Client ready to completion",
+    ),
+)
 _ENCODER_METRIC = MetricDesc(
     "encoder_compilation_time",
     "encoder_compilation",
@@ -112,6 +147,25 @@ def _metric_to_json(m: MetricStats) -> dict[str, Any]:
         f"{m.key}_times": m.values,
         f"{m.key}_percentiles": m.percentiles,
     }
+
+
+@contextmanager
+def _startup_diagnostics(path: str):
+    previous = os.environ.get("VLLM_STARTUP_DIAGNOSTICS")
+    previous_file = os.environ.get("VLLM_STARTUP_DIAGNOSTICS_FILE")
+    os.environ["VLLM_STARTUP_DIAGNOSTICS"] = "1"
+    os.environ["VLLM_STARTUP_DIAGNOSTICS_FILE"] = path
+    try:
+        yield
+    finally:
+        if previous_file is not None:
+            os.environ["VLLM_STARTUP_DIAGNOSTICS_FILE"] = previous_file
+        else:
+            os.environ.pop("VLLM_STARTUP_DIAGNOSTICS_FILE", None)
+        if previous is None:
+            os.environ.pop("VLLM_STARTUP_DIAGNOSTICS", None)
+        else:
+            os.environ["VLLM_STARTUP_DIAGNOSTICS"] = previous
 
 
 @contextmanager
@@ -198,6 +252,97 @@ def save_to_pytorch_benchmark_format(
             write_to_json(f"{base_name}.{m.key}.pytorch.json", records)
 
 
+def _read_startup_events(log, row: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Read structured events and calculate stages with comparable clocks."""
+    log.flush()
+    log.seek(0)
+    events = []
+    for line in log:
+        text = line.decode("utf-8", errors="replace")
+        if _EVENT_PREFIX in text:
+            text = text.split(_EVENT_PREFIX, 1)[1]
+        try:
+            event = json.loads(text)
+        except (ValueError, TypeError):
+            continue
+        if (
+            not isinstance(event, dict)
+            or not isinstance(event.get("name"), str)
+            or not isinstance(event.get("role"), str)
+            or type(event.get("pid")) is not int
+            or type(event.get("time")) not in (int, float)
+            or not math.isfinite(event["time"])
+        ):
+            continue
+        events.append(event)
+
+    stages: dict[str, float | None] = {}
+    for start, end in zip(_STARTUP_BOUNDARIES, _STARTUP_BOUNDARIES[1:]):
+        starts = [event for event in events if event["name"] == start]
+        ends = [event for event in events if event["name"] == end]
+        duration = None
+        if len(starts) == len(ends) == 1:
+            first, last = starts[0], ends[0]
+            same_process = first["pid"] == last["pid"] and (
+                first.get("host") == last.get("host")
+            )
+            domain = first.get("clock_domain")
+            same_clock = (
+                isinstance(domain, str)
+                and bool(domain)
+                and domain == last.get("clock_domain")
+                and isinstance(first.get("host"), str)
+                and first["host"] == last.get("host")
+            )
+            if (same_process or same_clock) and last["time"] >= first["time"]:
+                duration = last["time"] - first["time"]
+        stages[f"{start}_to_{end}"] = duration
+
+    if row is not None:
+        host, domain = socket.gethostname(), clock_domain()
+        loads = [event for event in events if event["name"] == "model_load_start"]
+        engines = [event for event in events if event["name"] == "engine_ready"]
+
+        def comparable(event):
+            return (
+                domain is not None
+                and event.get("host") == host
+                and event.get("clock_domain") == domain
+            )
+
+        load = (
+            min(event["time"] for event in loads)
+            if loads and all(comparable(event) for event in loads)
+            else None
+        )
+        engine = (
+            engines[0]["time"] if len(engines) == 1 and comparable(engines[0]) else None
+        )
+        launch = row["launch_time"]
+        ready = launch + row["ready_time"] if "ready_time" in row else None
+        done = launch + row["completion_time"] if "completion_time" in row else None
+        boundaries = (launch, load, engine, ready, done)
+        for desc, start, end in zip(_STAGE_METRICS, boundaries, boundaries[1:]):
+            stages[desc.iter_key] = (
+                end - start
+                if row["verified"]
+                and start is not None
+                and end is not None
+                and end >= start
+                else None
+            )
+    return {
+        "startup_events": events,
+        "startup_stages": stages,
+        "cache_events": [
+            event
+            for event in events
+            if any("cache" in key.lower() for key in event)
+            or "cache" in event["name"].lower()
+        ],
+    }
+
+
 def _read_completion(
     server: ServerProcess,
     row: dict[str, Any],
@@ -225,6 +370,8 @@ def _read_completion(
     text: list[str] = []
     ids: list[int] | None = None
     finish = None
+    request_start = time.monotonic()
+    row["request_start_time"] = request_start - server.launch_time
     with session.post(
         url + "/v1/completions", json=payload, stream=True, timeout=300
     ) as response:
@@ -238,6 +385,8 @@ def _read_completion(
             if data == b"[DONE]":
                 if not text or finish not in ("stop", "length"):
                     break
+                row["completion_time"] = arrival - server.launch_time
+                row["request_latency"] = arrival - request_start
                 output = model, "".join(text), ids
                 if reference is not None and output != reference:
                     raise ValueError("Completion differs from the reference")
@@ -323,6 +472,7 @@ def _bench_server(args: argparse.Namespace) -> None:
                 with (
                     cold_startup() if phase == "cold" else nullcontext(),
                     log_path.open("wb") if log_path else nullcontext() as log,
+                    tempfile.NamedTemporaryFile(mode="w+b") as events_file,
                     requests.Session() as session,
                 ):
                     if log_path:
@@ -331,7 +481,9 @@ def _bench_server(args: argparse.Namespace) -> None:
                     server = ServerProcess(cmd, [], show_stdout=True, session=session)
                     if server.is_server_ready(timeout=1.0):
                         raise RuntimeError(f"{server.server_address} already answers")
-                    server.start(log=log, dev_mode=False)
+                    with _startup_diagnostics(events_file.name):
+                        server.start(log=log, dev_mode=False)
+                    row["launch_time"] = server.launch_time
                     try:
                         server.wait_until_ready(
                             timeout, poll_interval=0.05, request_timeout=1.0
@@ -342,11 +494,16 @@ def _bench_server(args: argparse.Namespace) -> None:
                         except (requests.RequestException, ValueError, KeyError) as exc:
                             row["error"] = str(exc)
                     finally:
-                        if server.stop(grace_period=30):
-                            row["forced_kill"] = True
-                            raise RuntimeError("Server required SIGKILL")
-                        if server.is_server_ready(timeout=1.0):
-                            raise RuntimeError("Address still answers after shutdown")
+                        try:
+                            if server.stop(grace_period=30):
+                                row["forced_kill"] = True
+                                raise RuntimeError("Server required SIGKILL")
+                            if server.is_server_ready(timeout=1.0):
+                                raise RuntimeError(
+                                    "Address still answers after shutdown"
+                                )
+                        finally:
+                            row.update(_read_startup_events(events_file, row))
             except (
                 OSError,
                 RuntimeError,
@@ -355,6 +512,9 @@ def _bench_server(args: argparse.Namespace) -> None:
                 KeyboardInterrupt,
             ) as exc:
                 row["verified"] = False
+                for desc in _STAGE_METRICS:
+                    if "startup_stages" in row:
+                        row["startup_stages"][desc.iter_key] = None
                 row["error"] = str(exc) or type(exc).__name__
                 stop_launching = True
             if not row["verified"]:
@@ -368,6 +528,16 @@ def _bench_server(args: argparse.Namespace) -> None:
             phase_metrics = [
                 _compute_metric(phase, m, verified) for m in _SERVE_METRICS
             ]
+            for desc in _STAGE_METRICS:
+                available = [
+                    row["startup_stages"]
+                    for row in verified
+                    if row["startup_stages"].get(desc.iter_key) is not None
+                ]
+                if available:
+                    phase_metrics.append(_compute_metric(phase, desc, available))
+                else:
+                    print(f"{desc.display_name}: unavailable")
             metrics.extend(phase_metrics)
             _print_phase(f"{phase.upper()} STARTUP", phase_metrics)
         print(f"{phase.capitalize()} verified starts: {len(verified)}/{len(rows)}")
@@ -414,7 +584,8 @@ def add_cli_args(parser: FlexibleArgumentParser):
     parser.add_argument(
         "--serve-cmd",
         help="Time a server command from launch to readiness and to the first "
-        "non-empty text in a streamed completion. Put all engine arguments inside "
+        "non-empty text and completion of a streamed response. Put all engine "
+        "arguments inside "
         "the quoted command. A start verifies when its completed response matches "
         "the first completed start in text and token IDs (when returned).",
     )

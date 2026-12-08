@@ -104,6 +104,7 @@ from vllm.utils.mem_utils import (
     format_gib,
     memory_profiling,
 )
+from vllm.utils.startup_diagnostics import startup_event
 from vllm.utils.torch_utils import set_random_seed, set_torch_threads_for_runtime
 from vllm.utils.vmm_driver import vmm_unavailable_reason
 from vllm.v1.attention.backends.utils import record_kv_cache_layout
@@ -626,7 +627,19 @@ class Worker(WorkerBase):
             self._scoped_allocator_max_split(max_split_size_mb=_MAX_SPLIT_SIZE_MB),
             self._external_weight_charges.track(),
         ):
+            startup_event(
+                "model_load_start",
+                role="worker",
+                rank=self.rank,
+                local_rank=self.local_rank,
+            )
             self.model_runner.load_model(load_dummy_weights=load_dummy_weights)
+            startup_event(
+                "model_load_end",
+                role="worker",
+                rank=self.rank,
+                local_rank=self.local_rank,
+            )
 
         if self._external_weight_charges.fallback_bytes:
             self.requested_memory = self._resolve_requested_memory()
@@ -730,8 +743,20 @@ class Worker(WorkerBase):
             # still need a profile run which compiles the model for
             # max_num_batched_tokens
             with set_current_vllm_config(self.vllm_config):
+                startup_event(
+                    "profile_start",
+                    role="worker",
+                    rank=self.rank,
+                    local_rank=self.local_rank,
+                )
                 self.model_runner.profile_run(
                     randomize_inputs=self.randomize_dummy_inputs
+                )
+                startup_event(
+                    "profile_end",
+                    role="worker",
+                    rank=self.rank,
+                    local_rank=self.local_rank,
                 )
                 self._reserve_dbo_workspaces()
 
@@ -771,7 +796,16 @@ class Worker(WorkerBase):
             self._scoped_allocator_max_split(max_split_size_mb=_MAX_SPLIT_SIZE_MB),
             set_current_vllm_config(self.vllm_config),
         ):
+            startup_event(
+                "profile_start",
+                role="worker",
+                rank=self.rank,
+                local_rank=self.local_rank,
+            )
             self.model_runner.profile_run(randomize_inputs=self.randomize_dummy_inputs)
+            startup_event(
+                "profile_end", role="worker", rank=self.rank, local_rank=self.local_rank
+            )
             self._reserve_dbo_workspaces()
 
         # Profile CUDA graph memory if graphs will be captured. The runner
@@ -787,7 +821,19 @@ class Worker(WorkerBase):
             current_platform.is_cuda_alike() or current_platform.is_xpu()
         )
         if may_capture_graphs and envs.VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS:
+            startup_event(
+                "cudagraph_profile_start",
+                role="worker",
+                rank=self.rank,
+                local_rank=self.local_rank,
+            )
             cudagraph_memory_estimate = self.model_runner.profile_cudagraph_memory()
+            startup_event(
+                "cudagraph_profile_end",
+                role="worker",
+                rank=self.rank,
+                local_rank=self.local_rank,
+            )
 
         init_free_memory = self.init_snapshot.free_memory
         free_gpu_memory = profile_result.after_profile.free_memory
@@ -929,6 +975,12 @@ class Worker(WorkerBase):
     @instrument(span_name="Allocate KV cache")
     def initialize_from_config(self, kv_cache_config: KVCacheConfig) -> None:
         """Allocate GPU KV cache with the specified kv_cache_config."""
+        startup_event(
+            "kv_cache_init_start",
+            role="worker",
+            rank=self.rank,
+            local_rank=self.local_rank,
+        )
         # Update local config with adjusted num blocks after profiling,
         # so that it's available to the warmup stage.
         self.cache_config.num_gpu_blocks = kv_cache_config.num_blocks
@@ -1005,6 +1057,12 @@ class Worker(WorkerBase):
             self.model_runner, "_init_kv_zero_meta"
         ):
             self.model_runner._init_kv_zero_meta()
+        startup_event(
+            "kv_cache_init_end",
+            role="worker",
+            rank=self.rank,
+            local_rank=self.local_rank,
+        )
 
     def extensible_kv_cache_unsupported_reason(self) -> str | None:
         # Every rank must reach the same decision: one that keeps the feature
@@ -1037,7 +1095,19 @@ class Worker(WorkerBase):
 
     def extend_kv_cache(self, num_blocks: int) -> None:
         """Commit the final size of an extensible KV cache."""
+        startup_event(
+            "kv_cache_extend_start",
+            role="worker",
+            rank=self.rank,
+            local_rank=self.local_rank,
+        )
         extend_kv_cache(self.model_runner, self._kv_cache_config, num_blocks)
+        startup_event(
+            "kv_cache_extend_end",
+            role="worker",
+            rank=self.rank,
+            local_rank=self.local_rank,
+        )
         self.cache_config.num_gpu_blocks = num_blocks
         if getattr(self.model_runner, "adaptive_verification", None) is not None:
             # Capture profiled step costs with only a block or two committed,
@@ -1047,8 +1117,15 @@ class Worker(WorkerBase):
     @instrument(span_name="Warmup (GPU)")
     def compile_or_warm_up_model(self) -> CompilationTimes:
         # Warmup forwards record expert load like real ones.
+        startup_event(
+            "warmup_start", role="worker", rank=self.rank, local_rank=self.local_rank
+        )
         with self.model_runner.eplb.suppress():
-            return self._compile_or_warm_up_model()
+            result = self._compile_or_warm_up_model()
+        startup_event(
+            "warmup_end", role="worker", rank=self.rank, local_rank=self.local_rank
+        )
+        return result
 
     def _compile_or_warm_up_model(self) -> CompilationTimes:
         if self.cache_config.enable_extensible_kv_cache:

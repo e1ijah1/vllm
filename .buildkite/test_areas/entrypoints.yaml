@@ -32,6 +32,7 @@ steps:
   source_file_dependencies:
   - vllm/entrypoints
   - vllm/utils/flashinfer.py
+  - vllm/utils/startup_diagnostics.py
   - tests/entrypoints/unit_tests
   - tests/entrypoints/launchers
   - tests/entrypoints/common

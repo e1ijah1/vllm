@@ -29,6 +29,7 @@ from vllm.forward_context import get_forward_context, is_forward_context_availab
 from vllm.logger import init_logger
 from vllm.sequence import IntermediateTensors
 from vllm.utils.import_utils import resolve_obj_by_qualname
+from vllm.utils.startup_diagnostics import startup_event
 
 from .monitor import monitor_profiling_run, monitor_torch_compile
 
@@ -324,8 +325,17 @@ def _try_load_aot_compiled_fn(
                 log_prefix,
                 aot_compilation_path,
             )
+        startup_event("cache", cache="aot_compile", outcome="hit", reason="loaded")
         return loaded_fn
     except Exception as e:
+        if isinstance(e, FileNotFoundError) and e.filename == aot_compilation_path:
+            startup_event(
+                "cache", cache="aot_compile", outcome="miss", reason="not_found"
+            )
+        else:
+            startup_event(
+                "cache", cache="aot_compile", outcome="error", reason="load_failed"
+            )
         if os.path.exists(aot_compilation_path):
             if isinstance(e, EOFError):
                 message = "Compile cache file corrupted."
@@ -599,6 +609,10 @@ def _support_torch_compile(
                     ):
                         output = self.aot_compiled_fn(self, *args, **kwargs)
                     return output
+            elif not self.compiled:
+                startup_event(
+                    "cache", cache="aot_compile", outcome="bypass", reason="disabled"
+                )
 
         if self.compiled:
             assert (

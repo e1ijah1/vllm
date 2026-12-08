@@ -97,6 +97,11 @@ class NoSignalServer(uvicorn.Server):
     async def startup(self, sockets: list[socket.socket] | None = None) -> None:
         try:
             await self._startup(sockets)
+            if self.started:
+                from vllm.utils.startup_diagnostics import log_summary, startup_event
+
+                startup_event("http_ready", role="api", source="uvicorn_started")
+                log_summary()
         finally:
             self.startup_complete.set()
             if self._exit_after_startup:

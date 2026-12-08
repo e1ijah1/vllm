@@ -129,12 +129,24 @@ async def build_and_serve(
     if log_config is not None:
         uvicorn_kwargs["log_config"] = log_config
 
+    from vllm.utils.startup_diagnostics import (
+        StartupResponseMiddleware,
+        enabled,
+        initialize,
+        startup_event,
+    )
+
+    initialize()
+    startup_event("api_setup_start", role="api")
     supported_tasks = await engine_client.get_supported_tasks()
     model_config = engine_client.model_config
 
     logger.info("Supported tasks: %s", supported_tasks)
     app = build_app(args, supported_tasks, model_config)
+    if enabled():
+        app.add_middleware(StartupResponseMiddleware)
     await init_app_state(engine_client, app.state, args, supported_tasks)
+    startup_event("api_setup_end", role="api")
 
     logger.info("Starting vLLM server on %s", listen_address)
 
@@ -180,6 +192,10 @@ async def run_server_worker(
     listen_address, sock, args, client_config=None, **uvicorn_kwargs
 ) -> None:
     """Run a single API server worker."""
+    from vllm.utils.startup_diagnostics import initialize, startup_event
+
+    initialize()
+    startup_event("api_worker_start", role="api")
     init_parser_plugin(args)
 
     peer_loads = None
@@ -191,6 +207,7 @@ async def run_server_worker(
         args,
         client_config=client_config,
     ) as engine_client:
+        startup_event("engine_ready", role="api", source="client_initialized")
         shutdown_task = await build_and_serve(
             engine_client, listen_address, sock, args, peer_loads, **uvicorn_kwargs
         )
@@ -202,6 +219,9 @@ async def run_server_worker(
 
 
 def main():
+    from vllm.utils.startup_diagnostics import initialize
+
+    initialize()
     import uvloop
 
     from vllm.entrypoints.common.cli_args import (

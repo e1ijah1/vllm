@@ -52,6 +52,8 @@ if TYPE_CHECKING:
     FORCE_COLOR: bool = False
     VLLM_LOG_STATS_INTERVAL: float = 10.0
     VLLM_TRACE_FUNCTION: int = 0
+    VLLM_STARTUP_DIAGNOSTICS: bool = False
+    VLLM_STARTUP_DIAGNOSTICS_FILE: str | None = None
     VLLM_USE_FLASHINFER_SAMPLER: bool = True
     VLLM_PP_LAYER_PARTITION: str | None = None
     VLLM_CPU_KVCACHE_SPACE: int | None = None
@@ -920,6 +922,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # If set to 1, vllm will trace function calls
     # Useful for debugging
     "VLLM_TRACE_FUNCTION": lambda: int(os.getenv("VLLM_TRACE_FUNCTION", "0")),
+    # Emit structured startup timing and cache diagnostics.
+    "VLLM_STARTUP_DIAGNOSTICS": lambda: (
+        os.getenv("VLLM_STARTUP_DIAGNOSTICS", "0").lower() in ("1", "true", "yes", "on")
+    ),
+    "VLLM_STARTUP_DIAGNOSTICS_FILE": lambda: os.getenv("VLLM_STARTUP_DIAGNOSTICS_FILE"),
     # Whether to use the FlashInfer top-k / top-p sampler on CUDA. Enabled
     # by default when the hardware supports it — set to 0 to opt out
     # explicitly, which forces the PyTorch-native (Triton for bs>=8) path.

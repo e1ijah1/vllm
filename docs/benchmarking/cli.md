@@ -1689,6 +1689,15 @@ vllm bench startup --serve-cmd 'vllm serve Qwen/Qwen3-0.6B --port 8100' \
 Each iteration launches a fresh server on the specified address, which must
 be idle. Both clocks start at launch. One stops at the first successful
 `/health` poll, the other at the first non-empty text in a streamed completion.
+The benchmark also records the complete response (`[DONE]`) and request latency.
+It enables startup diagnostics for the server and reports four consecutive
+intervals: command launch to model loading, model loading to engine ready,
+engine ready to HTTP readiness, and HTTP readiness to complete response.
+The readiness and completion boundaries are observed by the benchmark client.
+Stage events are available for the standard local Python API server; unsupported
+or missing boundaries are reported as unavailable. Per-rank and nested timing
+intervals overlap and must not be added together.
+
 A start verifies when the completion finishes normally and its text and token
 IDs (when returned) match the first completed start. A healthy server can
 fail verification if it returns only empty text or EOS, lacks the
@@ -1706,3 +1715,26 @@ Other libraries' caches follow the environment. Warmup and warm starts reuse
 the caller's caches. `--server-ready-timeout` defaults to 1800 seconds to
 allow for a large model's first start. With `--output-json`, each iteration
 records the path to its server log. Otherwise the server writes to the terminal.
+
+To inspect startup in a standalone server, enable the same diagnostics:
+
+```bash
+VLLM_STARTUP_DIAGNOSTICS=1 vllm serve Qwen/Qwen3-0.6B --port 8100
+```
+
+The server logs structured `VLLM_STARTUP_EVENT` JSON and a stage summary at
+HTTP startup. The first-response and total intervals become available after the
+first successful completion or chat completion response has been handed to the
+ASGI server. Failed streams and disconnects observed by the application do not
+count; ASGI cannot confirm that the client received the response. The server's
+start is the earliest CLI
+instrumentation point, after Python and some imports have already started.
+The benchmark starts its clock before launching the command, so its total also
+includes command and process startup. Neither clock by itself identifies the
+exact container creation time. Probe intervals, the model, configuration,
+page cache, compilation cache, and GPU state all affect comparisons. These
+operational boundaries approximate the article's categories but may not match
+another measurement's boundaries exactly. Aggregated server stage timings are
+unavailable when multiple API workers are detected; per-process events remain
+available. Cross-process timing requires a verifiable shared Linux boot and time
+namespace; otherwise the affected stages are unavailable.
